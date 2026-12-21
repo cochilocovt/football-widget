@@ -205,7 +205,9 @@ final class Store: ObservableObject {
             let minutes = max(1, Int(ceil(alert.match.kickoff.timeIntervalSince(alert.fireDate) / 60)))
             content.body = "Kicks off in \(minutes) minute\(minutes == 1 ? "" : "s") · \(alert.match.competition.name) · \(time.string(from: alert.match.kickoff))"
             content.sound = .default
-            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, alert.fireDate.timeIntervalSince(now)), repeats: false)
+            // An alert due right now gets no trigger: a pending one could be cancelled by the next reschedule.
+            let wait = alert.fireDate.timeIntervalSince(now)
+            let trigger = wait > 1 ? UNTimeIntervalNotificationTrigger(timeInterval: wait, repeats: false) : nil
             center.add(UNNotificationRequest(identifier: alert.key, content: content, trigger: trigger))
             recorded[alert.key] = alert.fireDate
         }

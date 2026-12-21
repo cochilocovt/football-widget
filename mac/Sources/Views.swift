@@ -46,7 +46,7 @@ struct WidgetView: View {
     // MARK: fixtures
 
     private var chips: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 62), spacing: 5)], alignment: .leading, spacing: 5) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 46), spacing: 5)], alignment: .leading, spacing: 5) {
             chip("", "All", .white)
             if !store.following.isEmpty { chip("fav", "★ Mine", .followed) }
             ForEach(Competition.all.filter { store.enabled.contains($0.id) }) { c in
