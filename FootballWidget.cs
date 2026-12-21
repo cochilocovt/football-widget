@@ -24,57 +24,11 @@ using System.Windows.Threading;
 [assembly: AssemblyTitle("Football Widget")]
 [assembly: AssemblyProduct("Football Widget")]
 [assembly: AssemblyDescription("Upcoming football fixtures on your desktop")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
 
 namespace FootballWidget
 {
-    class Competition
-    {
-        public string Id;
-        public string Name;
-        public string Short;
-        public string Color;
-        public bool OnByDefault;
-
-        public Competition(string id, string name, string shortName, string color, bool onByDefault)
-        {
-            Id = id; Name = name; Short = shortName; Color = color; OnByDefault = onByDefault;
-        }
-
-        public static readonly Competition[] All =
-        {
-            new Competition("esp.1", "LaLiga", "LaLiga", "#FF5A5F", true),
-            new Competition("eng.1", "Premier League", "Premier", "#A66BFF", true),
-            new Competition("esp.copa_del_rey", "Copa del Rey", "Copa", "#F5B942", true),
-            new Competition("uefa.champions", "Champions League", "UCL", "#4C8DFF", true),
-            new Competition("ita.1", "Serie A", "Serie A", "#2FC4B2", false),
-            new Competition("ger.1", "Bundesliga", "Bundes", "#E8486B", false),
-            new Competition("fra.1", "Ligue 1", "Ligue 1", "#9BD64A", false),
-            new Competition("uefa.europa", "Europa League", "UEL", "#FF8A3D", false)
-        };
-    }
-
-    class Team
-    {
-        public string Name;
-        public string Logo;
-        public string Score;
-    }
-
-    class Match
-    {
-        public Competition Competition;
-        public DateTime Kickoff;   // local time
-        public bool Live;
-        public bool Finished;
-        public bool TimeUnknown;
-        public string Clock;
-        public string Round;
-        public Team Home;
-        public Team Away;
-    }
-
     static class Feed
     {
         const string Url = "https://site.api.espn.com/apis/site/v2/sports/soccer/{0}/scoreboard?dates={1}&limit=300";
@@ -109,6 +63,7 @@ namespace FootballWidget
                 var state = Text(type, "state");
                 var match = new Match
                 {
+                    Id = Text(ev, "id"),
                     Competition = competition,
                     Kickoff = utc.ToLocalTime(),
                     Live = state == "in",
@@ -122,7 +77,9 @@ namespace FootballWidget
                     var info = Child(side, "team");
                     var team = new Team
                     {
+                        Id = Text(info, "id"),
                         Name = Text(info, "shortDisplayName"),
+                        FullName = Text(info, "displayName"),
                         Logo = Text(info, "logo"),
                         Score = Text(side, "score")
                     };
@@ -168,6 +125,8 @@ namespace FootballWidget
         public double Height = 560;
         public bool Pinned;
         public string Filter = "";
+        public Dictionary<string, string> Following = new Dictionary<string, string>(); // team id -> name
+        public HashSet<string> Sent = new HashSet<string>();
         public List<string> Enabled = Competition.All.Where(c => c.OnByDefault).Select(c => c.Id).ToList();
 
         static readonly string Folder = Path.Combine(
@@ -202,6 +161,12 @@ namespace FootballWidget
                     if (parts[0] == "height" && parsed) settings.Height = number;
                     if (parts[0] == "pinned") settings.Pinned = parts[1] == "True";
                     if (parts[0] == "filter") settings.Filter = parts[1];
+                    if (parts[0] == "follow")
+                    {
+                        var team = parts[1].Split(new[] { '|' }, 2);
+                        if (team.Length == 2) settings.Following[team[0]] = team[1];
+                    }
+                    if (parts[0] == "sent" && Alerts.KickoffOf(parts[1]) > DateTime.UtcNow.AddDays(-2)) settings.Sent.Add(parts[1]);
                     if (parts[0] == "enabled") settings.Enabled = parts[1].Split(',').Where(s => s.Length > 0).ToList();
                 }
             }
@@ -215,7 +180,7 @@ namespace FootballWidget
             try
             {
                 Directory.CreateDirectory(Folder);
-                File.WriteAllLines(FilePath, new[]
+                var lines = new List<string>
                 {
                     "left=" + Left.ToString(CultureInfo.InvariantCulture),
                     "top=" + Top.ToString(CultureInfo.InvariantCulture),
@@ -224,7 +189,10 @@ namespace FootballWidget
                     "pinned=" + Pinned,
                     "filter=" + Filter,
                     "enabled=" + string.Join(",", Enabled)
-                });
+                };
+                lines.AddRange(Following.Select(t => "follow=" + t.Key + "|" + t.Value));
+                lines.AddRange(Sent.Select(key => "sent=" + key));
+                File.WriteAllLines(FilePath, lines);
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
@@ -308,6 +276,69 @@ namespace FootballWidget
         }
     }
 
+    // Tray icon; its balloon tips appear as ordinary Windows notifications.
+    static class Tray
+    {
+        public static System.Windows.Forms.NotifyIcon Create(Action show, Action test, Action exit)
+        {
+            var icon = new System.Windows.Forms.NotifyIcon { Icon = Draw(), Text = "Football Widget", Visible = true };
+            var menu = new System.Windows.Forms.ContextMenuStrip();
+            menu.Items.Add("Show widget", null, delegate { show(); });
+            menu.Items.Add("Send test notification", null, delegate { test(); });
+            menu.Items.Add("Exit", null, delegate { exit(); });
+            icon.ContextMenuStrip = menu;
+            icon.MouseClick += delegate(object sender, System.Windows.Forms.MouseEventArgs e)
+            {
+                if (e.Button == System.Windows.Forms.MouseButtons.Left) show();
+            };
+            icon.BalloonTipClicked += delegate { show(); };
+            return icon;
+        }
+
+        public static void Notify(System.Windows.Forms.NotifyIcon icon, string title, string text)
+        {
+            if (text.Length > 250) text = text.Substring(0, 247) + "...";
+            icon.ShowBalloonTip(10000, title, text, System.Windows.Forms.ToolTipIcon.None);
+        }
+
+        public static void Test(string resultPath)
+        {
+            using (var icon = Create(delegate { }, delegate { }, delegate { }))
+            {
+                bool shown = false;
+                icon.BalloonTipShown += delegate { shown = true; };
+                Notify(icon, "Football Widget", "Notifications are working.");
+                var until = DateTime.Now.AddSeconds(8);
+                while (DateTime.Now < until)
+                {
+                    System.Windows.Forms.Application.DoEvents();
+                    Thread.Sleep(50);
+                }
+                File.WriteAllText(resultPath, "shown=" + shown);
+            }
+        }
+
+        // A gold dot with a star, drawn here so the app needs no image files.
+        static System.Drawing.Icon Draw()
+        {
+            using (var bitmap = new System.Drawing.Bitmap(32, 32))
+            using (var g = System.Drawing.Graphics.FromImage(bitmap))
+            using (var font = new System.Drawing.Font("Segoe UI Symbol", 17, System.Drawing.GraphicsUnit.Pixel))
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                g.FillEllipse(new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(21, 25, 34)), 0, 0, 31, 31);
+                var centred = new System.Drawing.StringFormat
+                {
+                    Alignment = System.Drawing.StringAlignment.Center,
+                    LineAlignment = System.Drawing.StringAlignment.Center
+                };
+                g.DrawString("\u2605", font, System.Drawing.Brushes.Gold, new System.Drawing.RectangleF(0, 0, 32, 32), centred);
+                return System.Drawing.Icon.FromHandle(bitmap.GetHicon());
+            }
+        }
+    }
+
     class Widget : Window
     {
         const string Layout = @"
@@ -364,14 +395,26 @@ namespace FootballWidget
     <DockPanel DockPanel.Dock='Top' x:Name='Header' Background='Transparent'>
       <Button x:Name='CloseButton' DockPanel.Dock='Right' Content='&#x2715;' ToolTip='Close'/>
       <Button x:Name='RefreshButton' DockPanel.Dock='Right' Content='&#x21BB;' FontSize='14' ToolTip='Refresh now'/>
+      <Button x:Name='TeamsButton' DockPanel.Dock='Right' Content='&#x2605;' FontSize='14' ToolTip='Follow teams'/>
       <TextBlock Text='Fixtures' Foreground='White' FontSize='17' FontWeight='SemiBold' VerticalAlignment='Center'/>
     </DockPanel>
     <WrapPanel DockPanel.Dock='Top' x:Name='Chips' Margin='0,8,0,4'/>
     <TextBlock DockPanel.Dock='Bottom' x:Name='Status' Foreground='#7C879C' FontSize='10.5' Margin='0,6,14,0'
                TextTrimming='CharacterEllipsis'/>
-    <ScrollViewer VerticalScrollBarVisibility='Auto' HorizontalScrollBarVisibility='Disabled'>
-      <StackPanel x:Name='List' Margin='0,0,4,0'/>
-    </ScrollViewer>
+    <Grid>
+      <ScrollViewer x:Name='Fixtures' VerticalScrollBarVisibility='Auto' HorizontalScrollBarVisibility='Disabled'>
+        <StackPanel x:Name='List' Margin='0,0,4,0'/>
+      </ScrollViewer>
+      <DockPanel x:Name='Picker' Visibility='Collapsed'>
+        <TextBlock DockPanel.Dock='Top' Foreground='#8A95AB' FontSize='11' TextWrapping='Wrap' Margin='2,4,0,6'
+                   Text='Tick a team to get alerts 30 and 5 minutes before kickoff. Type to search.'/>
+        <TextBox DockPanel.Dock='Top' x:Name='Search' Margin='0,0,4,6' Padding='6,4' Foreground='White'
+                 CaretBrush='White' Background='#1FFFFFFF' BorderBrush='#33FFFFFF'/>
+        <ScrollViewer VerticalScrollBarVisibility='Auto' HorizontalScrollBarVisibility='Disabled'>
+          <StackPanel x:Name='Teams' Margin='2,0,4,0'/>
+        </ScrollViewer>
+      </DockPanel>
+    </Grid>
   </DockPanel>
   </Grid>
 </Border>";
@@ -387,6 +430,14 @@ namespace FootballWidget
         readonly StackPanel list;
         readonly WrapPanel chips;
         readonly TextBlock status;
+        readonly FrameworkElement picker;
+        readonly FrameworkElement fixtures;
+        readonly TextBox search;
+        readonly StackPanel teamList;
+        readonly Button teamsButton;
+        readonly DispatcherTimer alertTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
+        System.Windows.Forms.NotifyIcon tray;
+        bool picking;
         readonly string snapshotPath;
         DateTime lastFullLoad = DateTime.MinValue;
         DateTime lastSuccess = DateTime.MinValue;
@@ -396,7 +447,7 @@ namespace FootballWidget
         int columns = 1;
         bool uninstalling;
 
-        public Widget(string snapshotPath, Size? snapshotSize)
+        public Widget(string snapshotPath, Size? snapshotSize, bool snapshotPicker = false)
         {
             this.snapshotPath = snapshotPath;
             Title = "Football Fixtures";
@@ -415,6 +466,13 @@ namespace FootballWidget
             list = (StackPanel)root.FindName("List");
             chips = (WrapPanel)root.FindName("Chips");
             status = (TextBlock)root.FindName("Status");
+            picker = (FrameworkElement)root.FindName("Picker");
+            fixtures = (FrameworkElement)root.FindName("Fixtures");
+            search = (TextBox)root.FindName("Search");
+            teamList = (StackPanel)root.FindName("Teams");
+            teamsButton = (Button)root.FindName("TeamsButton");
+            teamsButton.Click += delegate { ShowPicker(!picking); };
+            search.TextChanged += delegate { RenderTeams(); };
             ((Button)root.FindName("CloseButton")).Click += delegate { Close(); };
             ((Button)root.FindName("RefreshButton")).Click += delegate { Reload(true); };
             ((FrameworkElement)root.FindName("Header")).MouseLeftButtonDown += delegate { DragMove(); };
@@ -434,11 +492,21 @@ namespace FootballWidget
             }
             Topmost = settings.Pinned;
             ContextMenu = BuildMenu();
+            ContextMenuOpening += delegate(object sender, ContextMenuEventArgs e) { ContextMenu = BuildMenu(e.OriginalSource as DependencyObject); };
             RenderChips();
             status.Text = "Loading fixtures...";
 
             timer.Tick += delegate { OnTick(); };
-            Loaded += delegate { Reload(true); timer.Start(); };
+            alertTimer.Tick += delegate { SendDueAlerts(); };
+            Loaded += delegate
+            {
+                if (snapshotPicker) ShowPicker(true); else Reload(true);
+                timer.Start();
+                if (snapshotPath != null) return;
+                tray = Tray.Create(ShowWidget, SendTestAlert, Close);
+                alertTimer.Start();
+            };
+            Closed += delegate { if (tray != null) tray.Dispose(); };
         }
 
         void PlaceOnScreen()
@@ -460,9 +528,28 @@ namespace FootballWidget
             if (snapshotPath == null && !uninstalling) settings.Save();
         }
 
-        ContextMenu BuildMenu()
+        ContextMenu BuildMenu(DependencyObject clicked = null)
         {
             var menu = new ContextMenu();
+            var row = MatchUnder(clicked);
+            if (row != null)
+            {
+                foreach (var side in new[] { row.Home, row.Away })
+                {
+                    var team = side;
+                    bool followed = settings.Following.ContainsKey(team.Id);
+                    var follow = new MenuItem { Header = (followed ? "Unfollow " : "Follow ") + team.Name };
+                    follow.Click += delegate { SetFollowing(team.Id, team.FullName, !followed); };
+                    menu.Items.Add(follow);
+                }
+                menu.Items.Add(new Separator());
+            }
+            var teamsItem = new MenuItem { Header = "Followed teams..." };
+            teamsItem.Click += delegate { ShowPicker(true); };
+            menu.Items.Add(teamsItem);
+            var test = new MenuItem { Header = "Send test notification" };
+            test.Click += delegate { SendTestAlert(); };
+            menu.Items.Add(test);
             var pin = new MenuItem { Header = "Always on top", IsCheckable = true, IsChecked = settings.Pinned };
             pin.Click += delegate
             {
@@ -487,7 +574,7 @@ namespace FootballWidget
                 item.Click += delegate
                 {
                     if (item.IsChecked) settings.Enabled.Add(c.Id); else settings.Enabled.Remove(c.Id);
-                    if (!settings.Enabled.Contains(settings.Filter)) settings.Filter = "";
+                    if (settings.Filter != "fav" && !settings.Enabled.Contains(settings.Filter)) settings.Filter = "";
                     Save();
                     RenderChips();
                     Render();
@@ -525,6 +612,133 @@ namespace FootballWidget
             return menu;
         }
 
+        // ---- following and alerts ---------------------------------------
+
+        static Match MatchUnder(DependencyObject element)
+        {
+            while (element != null)
+            {
+                var framework = element as FrameworkElement;
+                if (framework != null && framework.Tag is Match) return (Match)framework.Tag;
+                element = element is Visual ? VisualTreeHelper.GetParent(element) : LogicalTreeHelper.GetParent(element);
+            }
+            return null;
+        }
+
+        void SetFollowing(string id, string name, bool follow)
+        {
+            bool first = settings.Following.Count == 0;
+            if (follow) settings.Following[id] = name; else settings.Following.Remove(id);
+            if (settings.Following.Count == 0 && settings.Filter == "fav") settings.Filter = "";
+            Save();
+            RenderChips();
+            Render();
+            // Followed teams are tracked in every competition, so the others need fetching now.
+            if (follow && first) Reload(true);
+            SendDueAlerts();
+        }
+
+        void ShowPicker(bool show)
+        {
+            picking = show;
+            teamsButton.Content = show ? "Done" : "\u2605";
+            teamsButton.FontSize = show ? 11.5 : 14;
+            picker.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            fixtures.Visibility = show ? Visibility.Collapsed : Visibility.Visible;
+            chips.Visibility = show ? Visibility.Collapsed : Visibility.Visible;
+            if (!show) return;
+            search.Text = "";
+            RenderTeams();
+            Reload(true);
+            search.Focus();
+        }
+
+        void RenderTeams()
+        {
+            var teams = new Dictionary<string, string>(settings.Following);
+            foreach (var match in cache.Values.SelectMany(m => m))
+            {
+                teams[match.Home.Id] = match.Home.FullName;
+                teams[match.Away.Id] = match.Away.FullName;
+            }
+
+            var query = search.Text.Trim();
+            var shown = teams
+                .Where(t => query.Length == 0 || CultureInfo.InvariantCulture.CompareInfo.IndexOf(
+                    t.Value, query, CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace) >= 0)
+                .OrderByDescending(t => settings.Following.ContainsKey(t.Key))
+                .ThenBy(t => t.Value, StringComparer.CurrentCultureIgnoreCase);
+
+            teamList.Children.Clear();
+            foreach (var entry in shown)
+            {
+                var team = entry;
+                var box = new CheckBox
+                {
+                    Content = team.Value,
+                    IsChecked = settings.Following.ContainsKey(team.Key),
+                    Foreground = Paint("#E8ECF5"),
+                    FontSize = 12.5,
+                    Margin = new Thickness(0, 3, 0, 3)
+                };
+                box.Click += delegate { SetFollowing(team.Key, team.Value, box.IsChecked == true); };
+                teamList.Children.Add(box);
+            }
+            if (teamList.Children.Count == 0)
+                teamList.Children.Add(Label(loading ? "Loading teams..." : "No team matches.", 12, "#8A95AB",
+                    FontWeights.Normal, new Thickness(0, 8, 0, 0)));
+        }
+
+        void SendDueAlerts()
+        {
+            if (tray == null || settings.Following.Count == 0) return;
+            var due = Alerts.Due(cache.Values.SelectMany(m => m), settings.Following.Keys, settings.Sent, DateTime.Now)
+                .OrderBy(a => a.Match.Kickoff).ToList();
+            if (due.Count == 0) return;
+
+            foreach (var alert in due) settings.Sent.Add(alert.Key);
+            Save();
+
+            // One notification per tick: simultaneous kickoffs would otherwise replace each other.
+            if (due.Count == 1)
+            {
+                var match = due[0].Match;
+                Tray.Notify(tray, match.Home.Name + " v " + match.Away.Name,
+                    "Kicks off in " + Minutes(due[0].Minutes) + " \u00B7 " + match.Competition.Name + " \u00B7 " + match.Kickoff.ToString("HH:mm"));
+            }
+            else
+            {
+                Tray.Notify(tray, due.Count + " matches starting soon", string.Join("\n",
+                    due.Select(a => a.Match.Home.Name + " v " + a.Match.Away.Name + " in " + Minutes(a.Minutes))));
+            }
+        }
+
+        static string Minutes(int count)
+        {
+            return count + (count == 1 ? " minute" : " minutes");
+        }
+
+        void SendTestAlert()
+        {
+            if (tray != null) Tray.Notify(tray, "Football Widget", "Notifications are working.");
+        }
+
+        void ShowWidget()
+        {
+            // Bring it above other windows until the user clicks elsewhere.
+            Topmost = true;
+            Activate();
+            if (settings.Pinned) return;
+            EventHandler restore = null;
+            restore = delegate
+            {
+                Deactivated -= restore;
+                Topmost = false;
+                SendToBottom();
+            };
+            Deactivated += restore;
+        }
+
         // ---- data -------------------------------------------------------
 
         void OnTick()
@@ -549,7 +763,8 @@ namespace FootballWidget
 
             var today = DateTime.Today;
             var first = new DateTime(today.Year, today.Month, 1);
-            var jobs = (from competition in Competition.All.Where(c => settings.Enabled.Contains(c.Id))
+            bool everything = picking || settings.Following.Count > 0;
+            var jobs = (from competition in Competition.All.Where(c => everything || settings.Enabled.Contains(c.Id))
                         from offset in Enumerable.Range(0, full ? MonthsAhead : 1)
                         let month = first.AddMonths(offset)
                         select new
@@ -574,6 +789,8 @@ namespace FootballWidget
             if (full) lastFullLoad = DateTime.Now;
             loading = false;
             Render();
+            if (picking) RenderTeams();
+            SendDueAlerts();
 
             if (reloadRequested)
             {
@@ -587,8 +804,8 @@ namespace FootballWidget
         {
             var cutoff = DateTime.Now.AddHours(-3);
             return cache.Values.SelectMany(m => m)
-                .Where(m => settings.Enabled.Contains(m.Competition.Id))
-                .Where(m => settings.Filter.Length == 0 || m.Competition.Id == settings.Filter)
+                .Where(m => settings.Filter == "fav" ? Followed(m.Home) || Followed(m.Away)
+                    : settings.Enabled.Contains(m.Competition.Id) && (settings.Filter.Length == 0 || m.Competition.Id == settings.Filter))
                 .Where(m => !m.Finished && (m.Live || m.Kickoff > cutoff || (m.TimeUnknown && m.Kickoff.Date >= DateTime.Today)))
                 .OrderByDescending(m => m.Live)
                 .ThenBy(m => m.Kickoff);
@@ -596,10 +813,16 @@ namespace FootballWidget
 
         // ---- view -------------------------------------------------------
 
+        bool Followed(Team team)
+        {
+            return settings.Following.ContainsKey(team.Id);
+        }
+
         void RenderChips()
         {
             chips.Children.Clear();
             AddChip("", "All", "#FFFFFF");
+            if (settings.Following.Count > 0) AddChip("fav", "\u2605 Mine", "#FFD34D");
             foreach (var c in Competition.All.Where(c => settings.Enabled.Contains(c.Id)))
                 AddChip(c.Id, c.Short, c.Color);
         }
@@ -646,7 +869,8 @@ namespace FootballWidget
 
             if (matches.Count == 0 && !loading)
             {
-                var empty = settings.Enabled.Count == 0 ? "No competitions selected. Right-click to choose."
+                var empty = settings.Filter == "fav" ? "No upcoming matches for your teams yet."
+                    : settings.Enabled.Count == 0 ? "No competitions selected. Right-click to choose."
                     : failures > 0 ? "Could not reach the fixtures service. Retrying shortly."
                     : "No upcoming matches published yet.";
                 var text = Label(empty, 12, "#8A95AB", FontWeights.Normal, new Thickness(2, 20, 2, 0));
@@ -708,7 +932,8 @@ namespace FootballWidget
                 CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(6, 5, 6, 5),
                 Margin = new Thickness(0, 0, columns > 1 ? 4 : 0, 4),
-                ToolTip = tip
+                ToolTip = tip,
+                Tag = match
             };
         }
 
@@ -718,7 +943,9 @@ namespace FootballWidget
             var badge = new Image { Width = 16, Height = 16, Margin = new Thickness(0, 0, 7, 0), Source = Logo(team.Logo) };
             var holder = new Border { Child = badge };
             line.Children.Add(holder);
-            var name = Label(team.Name, 12.5, "#E8ECF5", FontWeights.Normal, new Thickness(0));
+            var name = Followed(team)
+                ? Label("\u2605 " + team.Name, 12.5, "#FFD34D", FontWeights.SemiBold, new Thickness(0))
+                : Label(team.Name, 12.5, "#E8ECF5", FontWeights.Normal, new Thickness(0));
             name.TextTrimming = TextTrimming.CharacterEllipsis;
             line.Children.Add(name);
             return line;
@@ -884,9 +1111,11 @@ namespace FootballWidget
             // --snapshot file.png [width height]
             var snapshot = args.Length >= 2 && args[0] == "--snapshot" ? Path.GetFullPath(args[1]) : null;
             Size? size = null;
-            if (snapshot != null && args.Length == 4)
+            if (snapshot != null && args.Length >= 4)
                 size = new Size(double.Parse(args[2], CultureInfo.InvariantCulture), double.Parse(args[3], CultureInfo.InvariantCulture));
 
+            // --notify-test result.txt : shows a notification and records whether Windows displayed it.
+            if (args.Length == 2 && args[0] == "--notify-test") { Tray.Test(args[1]); return; }
             if (args.Length == 1 && args[0] == "--install") { Installer.Install(); return; }
             if (args.Length == 1 && args[0] == "--uninstall") { Installer.Uninstall(); return; }
 
@@ -915,7 +1144,7 @@ namespace FootballWidget
             using (var mutex = new Mutex(true, "FootballWidget.SingleInstance", out first))
             {
                 if (!first && snapshot == null) return;
-                new Application().Run(new Widget(snapshot, size));
+                new Application().Run(new Widget(snapshot, size, args.Length == 5 && args[4] == "teams"));
             }
         }
     }
